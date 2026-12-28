@@ -487,7 +487,10 @@ namespace display_device {
     }
     const bool exclusive_vdd_off = session.physical_screen_mode == physical_screen_mode_e::off;
     const bool protect_topology = intent.privacy_artwork || exclusive_vdd_off;
-    if (protect_topology && (rdp_session_active || config.capture_target == "window" || settings.is_changing_settings_going_to_fail())) {
+    const bool locked_artwork_launch = intent.privacy_artwork && !rdp_session_active &&
+      config.capture_target != "window" && display_device::w_utils::is_user_session_locked();
+    if (protect_topology && !locked_artwork_launch &&
+        (rdp_session_active || config.capture_target == "window" || settings.is_changing_settings_going_to_fail())) {
       return { configure_result_t::result_e::privacy_screen_fail,
         "The physical screen mode requires an accessible console desktop and monitor capture.",
         "Unlock the host, select display capture, then reconnect." };
@@ -606,6 +609,26 @@ namespace display_device {
 
     const bool should_defer_display_settings = settings.is_changing_settings_going_to_fail();
 #ifdef _WIN32
+    if (locked_artwork_launch && should_defer_display_settings) {
+      const auto &display_id = parsed_config->device_id;
+      std::string failure;
+      configure_result_t result { configure_result_t::result_e::success, {}, {} };
+      if (!display_id.empty()) {
+        result.privacy_lease = start_physical_screen_session(
+          physical_screen_mode_e::artwork, display_id, config.vdd_privacy_image, failure);
+      }
+      if (!result.privacy_lease) {
+        restore_state_impl(revert_reason_e::config_cleanup);
+        return { configure_result_t::result_e::privacy_screen_fail,
+          display_id.empty() ? "No capture display was selected for physical screen mode." : std::move(failure), {} };
+      }
+      result.privacy_display_id = display_id;
+      privacy_display_id_ = display_id;
+      pending_vdd_.clear(false);
+      timer->setup_timer(nullptr);
+      BOOST_LOG(info) << "Started privacy artwork session while host is locked; cover pre-armed on Default desktop";
+      return result;
+    }
     if (protect_topology && should_defer_display_settings) {
       restore_state_impl(revert_reason_e::config_cleanup);
       return { configure_result_t::result_e::privacy_screen_fail,
@@ -845,10 +868,10 @@ namespace display_device {
   }
 
   void
-  session_t::stop_privacy_screen() {
+  session_t::stop_privacy_screen(bool lock_before_teardown) {
     if (!privacy_.configured()) return;
     privacy_.revoke();
-    platf::privacy_screen::stop();
+    platf::privacy_screen::stop(lock_before_teardown);
   }
 
   bool
@@ -1275,7 +1298,7 @@ namespace display_device {
   session_t::restore_state_impl(revert_reason_e reason) {
     cancel_deferred_restore();
 #ifdef _WIN32
-    stop_privacy_screen();
+    stop_privacy_screen(reason == revert_reason_e::stream_ended);
     // Stop exposing the implicit layer before changing HDR state or removing
     // the VDD. The layer itself is pass-through, but registration must remain
     // scoped to the stream that requested HDR on a Zako display.

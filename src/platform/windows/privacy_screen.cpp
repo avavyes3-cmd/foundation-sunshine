@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <wtsapi32.h>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
   #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -70,6 +71,17 @@ namespace platf::privacy_screen {
       }
       if (!capture) return {};
       return monitor_layout_t { *capture, std::move(covered) };
+    }
+
+    bool
+    on_active_console_default_thread() {
+      DWORD session {};
+      if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session != WTSGetActiveConsoleSessionId()) return false;
+      wchar_t name[64] {};
+      DWORD needed {};
+      HDESK thread_desk = GetThreadDesktop(GetCurrentThreadId());
+      return thread_desk && GetUserObjectInformationW(thread_desk, UOI_NAME, name, sizeof(name), &needed) &&
+             _wcsicmp(name, L"Default") == 0;
     }
 
     bool
@@ -345,9 +357,11 @@ namespace platf::privacy_screen {
     // Failure during setup leaves nothing running. After the handshake, keep
     // existing windows and hooks alive until session teardown acknowledges loss.
     std::string
-    present(HANDLE leave, const std::string &capture_id, const std::filesystem::path &path, std::function<void()> &on_failure,
+    present(HANDLE leave, const std::atomic_bool &lock_on_leave, const std::string &capture_id,
+            const std::filesystem::path &path, std::function<void()> &on_failure,
             const std::function<void()> &acknowledge) {
-      if (!on_user_desktop()) return "Privacy artwork requires the active console desktop.";
+      if (!on_active_console_default_thread()) return "Privacy artwork requires the active console desktop.";
+      bool seen_user_desktop = on_user_desktop();
       if (!SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return "Could not set per-monitor DPI awareness for privacy artwork.";
       std::string capture_path;
       const auto layout = query_layout(capture_id, capture_path);
@@ -389,16 +403,20 @@ namespace platf::privacy_screen {
       // Windows releases both redirections when the owning window is destroyed.
       // Register for hardware changes before checking for unprotected devices.
       HWND input_sink = windows.front();
-      const bool touch = RegisterPointerInputTarget(input_sink, PT_TOUCH) != FALSE;
-      const DWORD touch_error = touch ? ERROR_SUCCESS : GetLastError();
-      const bool pen = RegisterPointerInputTarget(input_sink, PT_PEN) != FALSE;
-      const DWORD pen_error = pen ? ERROR_SUCCESS : GetLastError();
-      const detail::pointer_redirections_t pointers { touch, pen };
+      bool touch = RegisterPointerInputTarget(input_sink, PT_TOUCH) != FALSE;
+      DWORD touch_error = touch ? ERROR_SUCCESS : GetLastError();
+      bool pen = RegisterPointerInputTarget(input_sink, PT_PEN) != FALSE;
+      DWORD pen_error = pen ? ERROR_SUCCESS : GetLastError();
+      detail::pointer_redirections_t pointers { touch, pen };
       if ((!touch || !pen) && !RegisterPointerDeviceNotifications(input_sink, FALSE)) {
-        return "Could not monitor changes to pointer devices (RegisterPointerDeviceNotifications error " + std::to_string(GetLastError()) + ").";
+        if (seen_user_desktop) {
+          return "Could not monitor changes to pointer devices (RegisterPointerDeviceNotifications error " + std::to_string(GetLastError()) + ").";
+        }
       }
       bool virtual_touch {};
-      if (auto error = pointer_isolation_error(pointers, touch_error, pen_error, virtual_touch); !error.empty()) return error;
+      if (seen_user_desktop) {
+        if (auto error = pointer_isolation_error(pointers, touch_error, pen_error, virtual_touch); !error.empty()) return error;
+      }
 
       auto visible = [&] {
         auto bounds = layout->covered.begin();
@@ -415,9 +433,14 @@ namespace platf::privacy_screen {
         return true;
       };
       if (screen.paint_failed) return "Could not paint the privacy artwork.";
-      if (!visible()) return "Could not verify capture-excluded artwork coverage on all active outputs.";
-      if (!on_user_desktop()) return "The active console desktop changed while starting privacy artwork.";
-      if (query_layout(capture_id, capture_path) != layout) return "The monitor layout changed while starting privacy artwork.";
+      if (seen_user_desktop) {
+        if (!visible()) return "Could not verify capture-excluded artwork coverage on all active outputs.";
+        if (!on_user_desktop()) return "The active console desktop changed while starting privacy artwork.";
+        if (query_layout(capture_id, capture_path) != layout) return "The monitor layout changed while starting privacy artwork.";
+      }
+      else {
+        BOOST_LOG(info) << "Privacy screen pre-armed on Default desktop while host is locked";
+      }
       std::promise<bool> input_ready;
       auto installed = input_ready.get_future();
       std::thread input_thread(filter_input, leave, std::move(input_ready));
@@ -429,7 +452,7 @@ namespace platf::privacy_screen {
       if (!SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED)) return "Could not keep the display awake for privacy artwork.";
       auto allow_sleep = util::fail_guard([] { SetThreadExecutionState(ES_CONTINUOUS); });
       cursor_guard_t cursor { layout->capture };
-      cursor.update();
+      if (seen_user_desktop) cursor.update();
       acknowledge();
 
       // The periodic check also notices secure-desktop transitions (e.g. Ctrl+Alt+Del).
@@ -438,11 +461,55 @@ namespace platf::privacy_screen {
       auto next_topology_check = next_check;
       bool logged_virtual_touch = false, notified_virtual_touch = false;
       for (;;) {
-        auto wait = MsgWaitForMultipleObjects(1, &leave, FALSE, 250, QS_ALLINPUT);
-        if (wait == WAIT_OBJECT_0) return {};
+        auto wait = MsgWaitForMultipleObjects(1, &leave, FALSE, seen_user_desktop ? 250 : 50, QS_ALLINPUT);
+        if (wait == WAIT_OBJECT_0) {
+          if (lock_on_leave.load(std::memory_order_acquire) && on_user_desktop()) {
+            BOOST_LOG(info) << "Privacy screen: locking workstation before removing cover";
+            bool lock_initiated = LockWorkStation() != FALSE;
+            if (!lock_initiated) {
+              BOOST_LOG(warning) << "Privacy screen: LockWorkStation failed (error " << GetLastError() << "), trying WTSDisconnectSession";
+              lock_initiated = WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, FALSE) != FALSE;
+            }
+            if (lock_initiated) {
+              const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+              while (on_user_desktop() && std::chrono::steady_clock::now() < deadline) {
+                MSG msg {};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+                Sleep(15);
+              }
+              BOOST_LOG(info) << "Privacy screen: lock transition complete (on_user_desktop=" << on_user_desktop() << ")";
+            }
+          }
+          return {};
+        }
         MSG msg {};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!on_failure) continue;
+        if (!seen_user_desktop) {
+          if (!on_user_desktop()) continue;
+          // Host just unlocked: ensure cover windows stay topmost and re-attempt pointer isolation if needed.
+          for (auto window : windows) {
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            InvalidateRect(window, nullptr, FALSE);
+            UpdateWindow(window);
+          }
+          if (!touch) {
+            touch = RegisterPointerInputTarget(input_sink, PT_TOUCH) != FALSE;
+            touch_error = touch ? ERROR_SUCCESS : GetLastError();
+          }
+          if (!pen) {
+            pen = RegisterPointerInputTarget(input_sink, PT_PEN) != FALSE;
+            pen_error = pen ? ERROR_SUCCESS : GetLastError();
+          }
+          pointers = { touch, pen };
+          if (!touch || !pen) {
+            RegisterPointerDeviceNotifications(input_sink, FALSE);
+          }
+          seen_user_desktop = true;
+          next_check = std::chrono::steady_clock::now();
+          next_topology_check = next_check;
+          BOOST_LOG(info) << "Privacy screen active on unlocked desktop";
+        }
         const bool changed = std::exchange(screen.geometry_changed, false);
         const auto now = std::chrono::steady_clock::now();
         if (!changed && now < next_check && !screen.paint_failed && wait != WAIT_FAILED) continue;
@@ -472,6 +539,7 @@ namespace platf::privacy_screen {
 
     struct worker_t {
       HANDLE leave = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      std::atomic_bool lock_on_leave { false };
       std::thread thread;
       ~worker_t() {
         if (leave) SetEvent(leave);
@@ -494,11 +562,11 @@ namespace platf::privacy_screen {
     std::promise<std::expected<void, std::string>> ready;
     auto result = ready.get_future();
     try {
-      next->thread = std::thread([leave = next->leave, on_failure = std::move(on_failure), started = std::move(ready),
-                                   capture = capture_device_id, path = image_path]() mutable {
+      next->thread = std::thread([leave = next->leave, lock_on_leave = &next->lock_on_leave, on_failure = std::move(on_failure),
+                                   started = std::move(ready), capture = capture_device_id, path = image_path]() mutable {
         bool acknowledged = false;
         try {
-          auto error = present(leave, capture, path, on_failure, [&] {
+          auto error = present(leave, *lock_on_leave, capture, path, on_failure, [&] {
             started.set_value({});
             acknowledged = true;
           });
@@ -520,8 +588,11 @@ namespace platf::privacy_screen {
   }
 
   void
-  stop() {
+  stop(bool lock_before_teardown) {
     std::lock_guard lock(worker_mutex);
+    if (worker) {
+      worker->lock_on_leave.store(lock_before_teardown, std::memory_order_release);
+    }
     worker.reset();
   }
 

@@ -333,7 +333,7 @@ namespace display_device {
     start_physical_screen_session(physical_screen_mode_e mode, const std::string &device_id, const std::string &image, std::string &failure);
 
     void
-    stop_privacy_screen();
+    stop_privacy_screen(bool lock_before_teardown = false);
 
     void
     terminate_privacy_streams(std::uint64_t generation, revert_reason_e reason);

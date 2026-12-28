@@ -14,8 +14,10 @@ namespace platf::privacy_screen {
   start(const std::string &capture_device_id, const std::filesystem::path &image_path, std::function<void()> on_failure);
 
   // Releases the windows and hooks before returning. Safe to call repeatedly.
+  // When lock_before_teardown is true and the user desktop is active, locks the
+  // workstation and waits for the desktop transition before removing the cover.
   void
-  stop();
+  stop(bool lock_before_teardown = false);
 
   // True while physical input is filtered. Remote HID must use SendInput then.
   bool
