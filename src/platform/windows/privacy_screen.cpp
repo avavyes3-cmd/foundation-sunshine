@@ -361,7 +361,10 @@ namespace platf::privacy_screen {
             const std::filesystem::path &path, std::function<void()> &on_failure,
             const std::function<void()> &acknowledge) {
       if (!on_active_console_default_thread()) return "Privacy artwork requires the active console desktop.";
-      bool seen_user_desktop = on_user_desktop();
+      auto is_unlocked_user_desktop = []() {
+        return on_user_desktop() && !display_device::w_utils::is_user_session_locked();
+      };
+      bool seen_user_desktop = is_unlocked_user_desktop();
       if (!SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return "Could not set per-monitor DPI awareness for privacy artwork.";
       std::string capture_path;
       const auto layout = query_layout(capture_id, capture_path);
@@ -487,7 +490,7 @@ namespace platf::privacy_screen {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!on_failure) continue;
         if (!seen_user_desktop) {
-          if (!on_user_desktop()) continue;
+          if (!is_unlocked_user_desktop()) continue;
           // Host just unlocked: keep cover windows topmost and allow DWM a brief
           // stabilization window before enforcing strict visibility/topology checks.
           for (auto window : windows) {
