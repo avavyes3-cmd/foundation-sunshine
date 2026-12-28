@@ -5489,7 +5489,7 @@ namespace stream {
         if (session->video.ccfb) BOOST_LOG(info) << "RFC 8888 video feedback negotiated for session " << launch_session.id;
       }
       session->config.monitor.capture_target = std::make_shared<streaming::capture_target_t>();
-      session->config.monitor.pin_display = static_cast<bool>(session->privacy_lease);
+      session->config.monitor.pin_display = static_cast<bool>(session->privacy_lease) && launch_session.use_vdd;
       session->config.monitor.allow_vdd_autoselect = true;
 
       session->control.connect_data = launch_session.control_connect_data;

@@ -212,40 +212,6 @@ namespace platf::privacy_screen {
       bool paint_failed = false;
     };
 
-    // Constrain relative remote mouse input to the captured output while the
-    // desktop spans other covered outputs. Only take ownership of an unrestricted cursor.
-    struct cursor_guard_t {
-      bounds_t capture;
-      bool owned = false;
-
-      void
-      update() {
-        RECT clip {};
-        if (!GetClipCursor(&clip)) return;
-        const auto x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const bounds_t desktop { x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-        const auto action = detail::cursor_clip_action({ clip.left, clip.top, clip.right, clip.bottom }, desktop, capture, owned);
-        if (action == detail::cursor_clip_e::session_limit) return;
-        const RECT target { capture.left, capture.top, capture.right, capture.bottom };
-        owned = action == detail::cursor_clip_e::confine_to_capture && ClipCursor(&target);
-
-        // An explicit game limit always wins. Rehome a cursor left on another output
-        // only if the requested point is also within the game's allowed area.
-        RECT usable {};
-        POINT p {};
-        if (IntersectRect(&usable, &clip, &target) && GetCursorPos(&p) && !PtInRect(&usable, p)) {
-          SetCursorPos(std::clamp(p.x, usable.left, usable.right - 1), std::clamp(p.y, usable.top, usable.bottom - 1));
-        }
-      }
-
-      ~cursor_guard_t() {
-        RECT current {};
-        if (owned && GetClipCursor(&current) && bounds_t { current.left, current.top, current.right, current.bottom } == capture) {
-          ClipCursor(nullptr);
-        }
-      }
-    };
-
     LRESULT CALLBACK
     window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
       auto *screen = reinterpret_cast<screen_t *>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -454,8 +420,6 @@ namespace platf::privacy_screen {
       if (!installed.get()) return "Could not install the local keyboard and mouse hooks for privacy artwork.";
       if (!SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED)) return "Could not keep the display awake for privacy artwork.";
       auto allow_sleep = util::fail_guard([] { SetThreadExecutionState(ES_CONTINUOUS); });
-      cursor_guard_t cursor { layout->capture };
-      if (seen_user_desktop) cursor.update();
       acknowledge();
 
       // The periodic check also notices secure-desktop transitions (e.g. Ctrl+Alt+Del).
@@ -551,7 +515,6 @@ namespace platf::privacy_screen {
           notify();
         }
         else {
-          cursor.update();
           if (verify_paths && virtual_touch && !notified_virtual_touch) {
             if (!std::exchange(logged_virtual_touch, true)) {
               BOOST_LOG(warning) << "Privacy screen allowing VIRTUAL_DIGITIZER without touch isolation (RegisterPointerInputTarget error " << touch_error << ").";
