@@ -459,6 +459,7 @@ namespace platf::privacy_screen {
       // A user-mode window and its input hooks belong only to the ordinary desktop.
       auto next_check = std::chrono::steady_clock::now();
       auto next_topology_check = next_check;
+      auto unlock_grace_until = std::chrono::steady_clock::time_point::min();
       bool logged_virtual_touch = false, notified_virtual_touch = false;
       for (;;) {
         auto wait = MsgWaitForMultipleObjects(1, &leave, FALSE, seen_user_desktop ? 250 : 50, QS_ALLINPUT);
@@ -487,7 +488,8 @@ namespace platf::privacy_screen {
         if (!on_failure) continue;
         if (!seen_user_desktop) {
           if (!on_user_desktop()) continue;
-          // Host just unlocked: ensure cover windows stay topmost and re-attempt pointer isolation if needed.
+          // Host just unlocked: keep cover windows topmost and allow DWM a brief
+          // stabilization window before enforcing strict visibility/topology checks.
           for (auto window : windows) {
             SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             InvalidateRect(window, nullptr, FALSE);
@@ -506,21 +508,41 @@ namespace platf::privacy_screen {
             RegisterPointerDeviceNotifications(input_sink, FALSE);
           }
           seen_user_desktop = true;
-          next_check = std::chrono::steady_clock::now();
-          next_topology_check = next_check;
-          BOOST_LOG(info) << "Privacy screen active on unlocked desktop";
+          const auto unlock_now = std::chrono::steady_clock::now();
+          unlock_grace_until = unlock_now + std::chrono::seconds(2);
+          next_check = unlock_now + std::chrono::milliseconds(250);
+          next_topology_check = unlock_grace_until;
+          BOOST_LOG(info) << "Privacy screen active on unlocked desktop (2s DWM grace)";
+          continue;
         }
         const bool changed = std::exchange(screen.geometry_changed, false);
         const auto now = std::chrono::steady_clock::now();
+        if (now < unlock_grace_until) {
+          for (auto window : windows) {
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+          }
+          continue;
+        }
         if (!changed && now < next_check && !screen.paint_failed && wait != WAIT_FAILED) continue;
         next_check = now + std::chrono::milliseconds(250);
         // Windows need not broadcast a resolution change when adding a clone.
         const bool verify_paths = changed || now >= next_topology_check;
         if (verify_paths) next_topology_check = now + std::chrono::seconds(1);
         const auto pointer_error = verify_paths ? pointer_isolation_error(pointers, touch_error, pen_error, virtual_touch) : std::string {};
-        if (wait == WAIT_FAILED || !filtering.load() || screen.paint_failed || !on_user_desktop() ||
-            !visible() || (verify_paths && (!pointer_error.empty() || query_layout(capture_id, capture_path) != layout))) {
-          BOOST_LOG(warning) << "Ending the stream after loss of privacy screen coverage";
+        const bool wait_failed = (wait == WAIT_FAILED);
+        const bool hooks_lost = !filtering.load();
+        const bool desktop_lost = !on_user_desktop();
+        const bool cover_not_visible = !visible();
+        const bool layout_changed = verify_paths && (query_layout(capture_id, capture_path) != layout);
+        if (wait_failed || hooks_lost || screen.paint_failed || desktop_lost ||
+            cover_not_visible || (verify_paths && (!pointer_error.empty() || layout_changed))) {
+          BOOST_LOG(warning) << "Ending the stream after loss of privacy screen coverage"
+                             << " (wait_failed=" << wait_failed
+                             << ", hooks_lost=" << hooks_lost
+                             << ", paint_failed=" << screen.paint_failed
+                             << ", desktop_lost=" << desktop_lost
+                             << ", cover_not_visible=" << cover_not_visible
+                             << ", layout_changed=" << layout_changed << ")";
           if (!pointer_error.empty()) BOOST_LOG(warning) << pointer_error;
           auto notify = std::exchange(on_failure, {});
           notify();
